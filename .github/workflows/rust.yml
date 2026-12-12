@@ -1,6 +1,8 @@
 name: "publish dev container prebuilt image"
 on:
   pull_request:
+    paths:
+      - "devcontainers/rust/**"
   push:
     branches:
       - main
