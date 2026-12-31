@@ -1,0 +1,153 @@
+name: jobchron
+
+on:
+  pull_request:
+    paths:
+      - "jobchron/**"
+      - ".github/workflows/jobchron.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "jobchron/**"
+      - ".github/workflows/jobchron.yml"
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/mooncellwiki/jobchron
+  IMAGE_TAG: 09f30782-1
+
+jobs:
+  build-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build jobchron image (verify only)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./jobchron
+          push: false
+          load: true
+          tags: jobchron:ci-check
+
+      - name: Smoke test against Redis 8.2.1
+        run: |
+          set -euo pipefail
+          net="jobchron-ci-$$"
+          redis_name="jobchron-redis-$$"
+          chron_name="jobchron-svc-$$"
+          cfg="$(mktemp)"
+          trap 'docker rm -fv "$chron_name" "$redis_name" >/dev/null 2>&1 || true; docker network rm "$net" >/dev/null 2>&1 || true; rm -f "$cfg"' EXIT
+
+          cat >"$cfg" <<EOF
+          {
+            "groups": { "basic": { "runners": 0 } },
+            "limits": { "claimTTL": { "*": 2 }, "attempts": { "*": 3 } },
+            "redis": { "aggregators": ["${redis_name}:6379"], "queues": ["${redis_name}:6379"] },
+            "dispatcher": "nothing"
+          }
+          EOF
+          chmod 0644 "$cfg"
+
+          docker network create --internal "$net" >/dev/null
+          docker run -d --name "$redis_name" --network "$net" redis:8.2.1 >/dev/null
+          for _ in $(seq 1 30); do
+            if [ "$(docker exec "$redis_name" redis-cli PING 2>/dev/null || true)" = "PONG" ]; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          stale=$(( $(date +%s) - 60 ))
+          docker exec "$redis_name" redis-cli SADD global:jobqueue:s-queuesWithJobs '["ciType","cidb-ci"]' >/dev/null
+          docker exec "$redis_name" redis-cli HSET cidb-ci:jobqueue:ciType:h-data id-1 payload >/dev/null
+          docker exec "$redis_name" redis-cli HSET cidb-ci:jobqueue:ciType:h-attempts id-1 1 >/dev/null
+          docker exec "$redis_name" redis-cli ZADD cidb-ci:jobqueue:ciType:z-claimed "$stale" id-1 >/dev/null
+
+          docker run -d --name "$chron_name" --network "$net" \
+            --user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges --read-only \
+            -v "${cfg}:/etc/jobchron/config.json:ro" \
+            jobchron:ci-check --config-file=/etc/jobchron/config.json >/dev/null
+
+          for _ in $(seq 1 30); do
+            if [ "$(docker exec "$redis_name" redis-cli --raw LLEN cidb-ci:jobqueue:ciType:l-unclaimed)" = "1" ] && \
+               [ "$(docker exec "$redis_name" redis-cli --raw ZCARD cidb-ci:jobqueue:ciType:z-claimed)" = "0" ]; then
+              docker stop --signal=SIGTERM --timeout=10 "$chron_name" >/dev/null
+              exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$chron_name")"
+              test "$exit_code" = "0"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs "$chron_name"
+          exit 1
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build-check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: jobchron-publish
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prevent overwriting an existing immutable release tag
+        run: |
+          if docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${IMAGE_NAME}:${IMAGE_TAG} already exists; bump IMAGE_TAG before publishing a new build."
+            exit 1
+          fi
+
+      - name: Extract Docker Metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: |
+            ${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ env.IMAGE_TAG }}
+            type=sha
+          labels: |
+            org.opencontainers.image.title=jobchron
+            org.opencontainers.image.description=MediaWiki Redis JobQueue chron service (wikimedia/mediawiki-services-jobrunner@09f30782)
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
+
+      - name: Build and push Docker image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./jobchron
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Print published digest
+        run: echo "Published ${IMAGE_NAME}:${IMAGE_TAG}@${{ steps.push.outputs.digest }}"
