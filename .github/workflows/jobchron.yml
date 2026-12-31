@@ -56,6 +56,7 @@ jobs:
             "dispatcher": "nothing"
           }
           EOF
+          chmod 0644 "$cfg"
 
           docker network create --internal "$net" >/dev/null
           docker run -d --name "$redis_name" --network "$net" redis:8.2.1 >/dev/null
